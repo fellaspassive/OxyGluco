@@ -1,11 +1,14 @@
 #include "StateController.h"
+#include <Arduino.h>
+#include <limits.h>
 
 StateController::StateController(DisplayManager& disp, SensorManager& sens,
-                               GlucoseAlgorithm& alg)
-    : display(disp), sensor(sens), algorithm(alg),
+                               GlucoseAlgorithm& alg, PulseManager& pls)
+    : display(disp), sensor(sens), algorithm(alg), pulse(pls),
       currentState(State::STANDBY),
       displayStartTime(0),
-      previousState(State::ERROR)
+      previousState(State::ERROR),
+      cachedHeartRate(0.0f)
 {
     cachedResult = {};
 }
@@ -27,7 +30,7 @@ void StateController::handleStandby() {
         previousState = State::STANDBY;
     }
 
-    if (sensor.checkFingerPresence()) {
+    if (sensor.checkFingerPresence() || pulse.checkFingerPresence()) {
         Serial.println("[STATE] Finger detected! -> FINGER_DETECTED");
         digitalWrite(LED_BUILTIN, HIGH);
         previousState = currentState;
@@ -39,7 +42,7 @@ void StateController::handleStandby() {
 }
 
 void StateController::handleFingerDetected() {
-    if (!sensor.checkFingerPresence()) {
+    if (!sensor.checkFingerPresence() && !pulse.checkFingerPresence()) {
         Serial.println("[STATE] Finger removed before measurement -> STANDBY");
         digitalWrite(LED_BUILTIN, LOW);
         previousState = currentState;
@@ -59,18 +62,13 @@ void StateController::handleMeasuring() {
     for (uint8_t i = 0; i < MEASUREMENTS_PER_READING; i++) {
         display.showMeasuring(i + 1, MEASUREMENTS_PER_READING);
 
-        // FIX: Take the actual measurement first, THEN check if it's valid
-        //      instead of calling checkFingerPresence() which wastes a read
-        //      and can zero out good data with a failed validation.
         auto spectralData = sensor.takeMeasurement();
 
         Serial.printf("[MEAS] Sample %d: R=%.0f S=%.0f T=%.0f U=%.0f V=%.0f W=%.0f total=%.0f\n",
-                      i + 1,
-                      spectralData.R, spectralData.S, spectralData.T,
+                      i + 1, spectralData.R, spectralData.S, spectralData.T,
                       spectralData.U, spectralData.V, spectralData.W,
                       spectralData.totalIntensity());
 
-        // If total signal drops near zero, finger was removed
         if (spectralData.totalIntensity() < 50.0f) {
             Serial.println("[STATE] Finger removed during measurement -> STANDBY");
             digitalWrite(LED_BUILTIN, LOW);
@@ -84,9 +82,10 @@ void StateController::handleMeasuring() {
     }
 
     cachedResult = algorithm.calculateResult();
+    cachedHeartRate = pulse.getLatestBPM(); // Grab latest pulse data
 
-    Serial.printf("[STATE] Measurement done: level=%.1f valid=%s status=%s\n",
-                  cachedResult.level,
+    Serial.printf("[STATE] Measurement done: Glu=%.1f BPM=%.0f valid=%s status=%s\n",
+                  cachedResult.level, cachedHeartRate,
                   cachedResult.isValid ? "YES" : "NO",
                   cachedResult.status);
 
@@ -112,7 +111,8 @@ void StateController::handleDisplayResult() {
                                      ? (totalSeconds - elapsedSeconds)
                                      : 0;
 
-    display.showResults(cachedResult.level, cachedResult.trend,
+    // Pass cachedHeartRate to the display
+    display.showResults(cachedResult.level, cachedResult.trend, cachedHeartRate,
                         cachedResult.status, remainingSeconds);
 
     if (isTimerExpired(displayStartTime, DISPLAY_DURATION)) {
@@ -123,9 +123,8 @@ void StateController::handleDisplayResult() {
         return;
     }
 
-    // Allow re-measurement after cooldown
     if (isTimerExpired(displayStartTime, REMEASURE_COOLDOWN) &&
-        sensor.checkFingerPresence()) {
+        (sensor.checkFingerPresence() || pulse.checkFingerPresence())) {
         Serial.println("[STATE] Re-measurement requested -> FINGER_DETECTED");
         previousState = currentState;
         currentState  = State::FINGER_DETECTED;
@@ -143,22 +142,16 @@ void StateController::handleError() {
         previousState = State::ERROR;
     }
 
-    // Blink LED
     static unsigned long lastBlink = 0;
     if (millis() - lastBlink > 500) {
         digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
         lastBlink = millis();
     }
 
-    // FIX: Only auto-recover if sensor is connected AND was previously
-    //      working — don't immediately bounce back to STANDBY on the
-    //      same tick that an invalid result sent us here.
     static unsigned long errorEntryTime = 0;
     if (previousState == State::ERROR) {
-        // We're already settled in ERROR state
         if (errorEntryTime == 0) errorEntryTime = millis();
 
-        // Wait at least 2 seconds before attempting recovery
         if (millis() - errorEntryTime > 2000 && sensor.isConnected()) {
             Serial.println("[STATE] Recovering from error -> STANDBY");
             errorEntryTime = 0;
@@ -171,8 +164,7 @@ void StateController::handleError() {
     delay(100);
 }
 
-bool StateController::isTimerExpired(unsigned long startTime,
-                                     unsigned long duration) const {
+bool StateController::isTimerExpired(unsigned long startTime, unsigned long duration) const {
     unsigned long currentTime = millis();
     if (currentTime >= startTime) {
         return (currentTime - startTime) >= duration;

@@ -3,116 +3,150 @@
 #include <U8g2lib.h>
 #include "DisplayManager.h"
 #include "SensorManager.h"
+#include "PulseManager.h"
 #include "GlucoseAlgorithm.h"
 #include "StateController.h"
 
-// ---------------------------------------------------------------------------
-// Hardware pin configuration — WeAct ESP32-C3 with built-in OLED
-// ---------------------------------------------------------------------------
+// FreeRTOS components
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
 struct HardwareConfig {
-    // AS7263 sensor I2C bus
     static constexpr int I2C_SDA      = 8;
     static constexpr int I2C_SCL      = 9;
 
-    // Built-in OLED (72x40) — software I2C, fixed on WeAct board
-    static constexpr int OLED_BUILTIN_CLK  = 6;   // built-in OLED SCL
-    static constexpr int OLED_BUILTIN_DATA = 5;   // built-in OLED SDA
+    static constexpr int OLED_BUILTIN_CLK  = 6;
+    static constexpr int OLED_BUILTIN_DATA = 5;
 
-    // External OLED (128x64) — software I2C on spare pins
-    // Wire: SDA -> GPIO4,  SCL -> GPIO3
     static constexpr int OLED_EXT_CLK  = 3;
     static constexpr int OLED_EXT_DATA = 4;
 
     static constexpr uint32_t I2C_CLOCK = 100000;
 };
 
+void taskController(void *pvParameters);
 void performI2CScan();
 
-// Built-in 72x40 OLED (WeAct on-board)
 U8G2_SSD1306_72X40_ER_F_SW_I2C u8g2_builtin(
-    U8G2_R0,
-    HardwareConfig::OLED_BUILTIN_CLK,
-    HardwareConfig::OLED_BUILTIN_DATA,
-    U8X8_PIN_NONE
+    U8G2_R0, HardwareConfig::OLED_BUILTIN_CLK, HardwareConfig::OLED_BUILTIN_DATA, U8X8_PIN_NONE
 );
 
-// External 128x64 SSD1306 OLED
 U8G2_SSD1306_128X64_NONAME_F_SW_I2C u8g2_external(
-    U8G2_R0,
-    HardwareConfig::OLED_EXT_CLK,
-    HardwareConfig::OLED_EXT_DATA,
-    U8X8_PIN_NONE
+    U8G2_R0, HardwareConfig::OLED_EXT_CLK, HardwareConfig::OLED_EXT_DATA, U8X8_PIN_NONE
 );
 
+SemaphoreHandle_t i2cMutex = NULL;
 DisplayManager   display(u8g2_builtin, u8g2_external);
 SensorManager    sensor;
+PulseManager     pulse;
 GlucoseAlgorithm algorithm;
-StateController  controller(display, sensor, algorithm);
+
+// Pass pulse to the state controller
+StateController  controller(display, sensor, algorithm, pulse);
 
 void setup() {
-    delay(1000);
-    pinMode(LED_BUILTIN, OUTPUT);
-    digitalWrite(LED_BUILTIN, HIGH);
-
     Serial.begin(115200);
-    delay(500);
-    Serial.println("\nESP32-C3 Glucose Monitor v2.0");
-    Serial.println("Initializing...");
+    while (!Serial && millis() < 2000) {}
+    
+    Serial.println("\nESP32-C3 Glucose & Pulse Monitor Booting...");
 
-    // Sensor I2C bus (Wire)
-    Wire.begin(HardwareConfig::I2C_SDA, HardwareConfig::I2C_SCL);
-    Wire.setClock(HardwareConfig::I2C_CLOCK);
+    pinMode(LED_BUILTIN, OUTPUT);
+    digitalWrite(LED_BUILTIN, LOW);
 
-    // Both OLEDs init inside display.begin()
     display.begin();
     display.showIntro();
-    delay(2000);
+    delay(1500);
+
+    i2cMutex = xSemaphoreCreateMutex();
+    
+    Wire.begin(HardwareConfig::I2C_SDA, HardwareConfig::I2C_SCL, HardwareConfig::I2C_CLOCK);
 
     performI2CScan();
 
     SensorManager::SensorConfig sensorConfig;
     sensorConfig.gain            = 3;
     sensorConfig.integrationTime = 100;
-    sensorConfig.bulbStabilizeMs = 50;
+    sensorConfig.bulbStabilizeMs = 150;
 
-    if (!sensor.begin(Wire, sensorConfig)) {
+    bool initSuccess = false;
+
+    if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
+        display.showInitProgress(1);
+        bool as7263Success = sensor.begin(Wire, sensorConfig);
+        
+        display.showInitProgress(2);
+        bool max30102Success = pulse.begin(Wire);
+
+        initSuccess = as7263Success && max30102Success;
+        xSemaphoreGive(i2cMutex);
+    }
+
+    if (!initSuccess) {
         display.showSensorError();
-        Serial.println("FATAL: Sensor initialization failed!");
+        Serial.println("FATAL: Peripherals failed to initialize.");
         while (1) {
             digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
-            delay(500);
+            delay(250);
         }
     }
 
-    digitalWrite(LED_BUILTIN, LOW);
-    Serial.println("System ready! Place finger on sensor.");
+    Serial.println("System ready. Starting FreeRTOS scheduler...");
+
+    xTaskCreatePinnedToCore(
+        taskController,
+        "TaskController",
+        4096,
+        NULL,
+        1,
+        NULL,
+        0
+    );
 }
 
 void loop() {
-    controller.update();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+void taskController(void *pvParameters) {
+    (void) pvParameters;
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(50); 
+
+    for (;;) {
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(25)) == pdTRUE) {
+            // Update pulse manager to clear MAX30102 FIFO and compute BPM
+            pulse.update();
+            
+            // Run system state machine
+            controller.update();
+            
+            xSemaphoreGive(i2cMutex);
+        }
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    }
 }
 
 void performI2CScan() {
-    Serial.println("\nScanning I2C devices...");
+    Serial.println("\nScanning I2C...");
     display.showI2CScanning();
 
     byte error, address;
     int  nDevices    = 0;
-    bool sensorFound = false;
+    bool asFound = false, maxFound = false;
 
-    for (address = 1; address < 127; address++) {
-        Wire.beginTransmission(address);
-        error = Wire.endTransmission();
-        if (error == 0) {
-            Serial.printf("Found device at 0x%02X\n", address);
-            if (address == 0x49) {
-                sensorFound = true;
-                Serial.println("AS7263 detected!");
+    if (xSemaphoreTake(i2cMutex, portMAX_DELAY) == pdTRUE) {
+        for (address = 1; address < 127; address++) {
+            Wire.beginTransmission(address);
+            error = Wire.endTransmission();
+            if (error == 0) {
+                if (address == 0x49) asFound = true;
+                if (address == 0x57) maxFound = true;
+                nDevices++;
             }
-            nDevices++;
         }
+        xSemaphoreGive(i2cMutex);
     }
-
-    display.showI2CScanResult(nDevices, sensorFound);
-    delay(2000);
+    display.showI2CScanResult(nDevices, asFound && maxFound);
+    delay(1000);
 }

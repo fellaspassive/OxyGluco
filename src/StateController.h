@@ -3,6 +3,7 @@
 
 #include "DisplayManager.h"
 #include "SensorManager.h"
+#include "PulseManager.h"
 #include "GlucoseAlgorithm.h"
 
 class StateController {
@@ -16,7 +17,7 @@ public:
     };
 
     StateController(DisplayManager& display, SensorManager& sensor,
-                   GlucoseAlgorithm& algorithm);
+                   GlucoseAlgorithm& algorithm, PulseManager& pulse);
 
     void  update();
     State getCurrentState() const { return currentState; }
@@ -25,19 +26,17 @@ private:
     DisplayManager&   display;
     SensorManager&    sensor;
     GlucoseAlgorithm& algorithm;
+    PulseManager&     pulse;
     State             currentState;
 
-    // Timing
     unsigned long displayStartTime;
-    static constexpr unsigned long DISPLAY_DURATION       = 10000; // ms
+    static constexpr unsigned long DISPLAY_DURATION       = 10000; 
     static constexpr unsigned long STANDBY_CHECK_INTERVAL = 1000;
     static constexpr unsigned long FINGER_DEBOUNCE_MS     = 500;
     static constexpr unsigned long REMEASURE_COOLDOWN     = 2000;
 
-    // FIX: Cache result so handleDisplayResult() doesn't recalculate every 500ms
     GlucoseAlgorithm::GlucoseResult cachedResult;
-
-    // FIX: Track previous state to detect entry into STANDBY (avoid redrawing every tick)
+    float cachedHeartRate;
     State previousState;
 
     void handleStandby();
